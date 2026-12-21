@@ -295,46 +295,43 @@ async fn fetch_events(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<Vec<IngestEvent>> {
-    let mut events = Vec::new();
-    let mut cursor = from;
-    let step = chrono::Duration::days(7);
-    while cursor < to {
-        let end = (cursor + step).min(to);
-        let path = format!("/api/0/buckets/{}/events", urlencoding::encode(bucket_id));
-        let url = format!("{}{path}", cfg.aw_url);
-        let mut req = http.get(&url).query(&[
-            ("start", cursor.to_rfc3339()),
-            ("end", end.to_rfc3339()),
-            ("limit", "-1".into()),
-        ]);
-        if !cfg.aw_token.is_empty() {
-            req = req.bearer_auth(&cfg.aw_token);
-        }
-        let response = req
-            .send()
-            .await
-            .with_context(|| format!("ActivityWatch is not reachable at {}", cfg.aw_url))?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "ActivityWatch bucket {bucket_id} returned {status}: {}",
-                trim_body(&body)
-            );
-        }
-        let batch: Vec<AwEvent> = response
-            .json()
-            .await
-            .with_context(|| format!("unexpected events payload for {bucket_id}"))?;
-        events.extend(batch.into_iter().map(|event| IngestEvent {
+    // One request for the whole range. Splitting it into chunks makes
+    // ActivityWatch clip any event that spans a chunk boundary.
+    let path = format!("/api/0/buckets/{}/events", urlencoding::encode(bucket_id));
+    let url = format!("{}{path}", cfg.aw_url);
+    let mut req = http.get(&url).query(&[
+        ("start", from.to_rfc3339()),
+        ("end", to.to_rfc3339()),
+        ("limit", "-1".into()),
+    ]);
+    if !cfg.aw_token.is_empty() {
+        req = req.bearer_auth(&cfg.aw_token);
+    }
+    let response = req
+        .send()
+        .await
+        .with_context(|| format!("ActivityWatch is not reachable at {}", cfg.aw_url))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "ActivityWatch bucket {bucket_id} returned {status}: {}",
+            trim_body(&body)
+        );
+    }
+    let batch: Vec<AwEvent> = response
+        .json()
+        .await
+        .with_context(|| format!("unexpected events payload for {bucket_id}"))?;
+    Ok(batch
+        .into_iter()
+        .map(|event| IngestEvent {
             id: event.id,
             timestamp: event.timestamp,
             duration: event.duration,
             data: event.data,
-        }));
-        cursor = end;
-    }
-    Ok(events)
+        })
+        .collect())
 }
 
 fn batch_buckets(buckets: Vec<IngestBucket>) -> Vec<Vec<IngestBucket>> {

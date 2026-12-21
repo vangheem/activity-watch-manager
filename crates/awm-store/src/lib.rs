@@ -6,6 +6,9 @@
 //! the previous file, because a long event can begin there and run into the
 //! range. Heartbeat merges in ActivityWatch grow an event's duration without
 //! changing its id, so ingest upserts on `(device_id, bucket_id, aw_event_id)`.
+//! ActivityWatch clips query responses to the requested window while keeping
+//! the event id, so upserts take the union of the stored and incoming spans
+//! instead of letting a shorter copy shrink or move an event.
 
 mod aggregate;
 
@@ -141,8 +144,13 @@ impl Store {
                     ON CONFLICT(device_id, bucket_id, aw_event_id) DO UPDATE SET
                         bucket_type = excluded.bucket_type,
                         client = excluded.client,
-                        timestamp_ms = excluded.timestamp_ms,
-                        duration_secs = excluded.duration_secs,
+                        timestamp_ms = MIN(events.timestamp_ms, excluded.timestamp_ms),
+                        duration_secs = (
+                            MAX(
+                                events.timestamp_ms + ROUND(events.duration_secs * 1000.0),
+                                excluded.timestamp_ms + ROUND(excluded.duration_secs * 1000.0)
+                            ) - MIN(events.timestamp_ms, excluded.timestamp_ms)
+                        ) / 1000.0,
                         app = excluded.app,
                         title = excluded.title,
                         url = excluded.url,
@@ -752,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn upsert_replaces_duration_without_duplicating() {
+    fn upsert_grows_duration_without_duplicating() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), 30).unwrap();
         let start = 1_700_000_000_000i64;
@@ -779,5 +787,86 @@ mod tests {
             .summarize(start - 1_000, start + 86_400_000, None, "UTC", &[])
             .unwrap();
         assert!((summary.active_secs - 200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn clipped_copies_never_shrink_or_move_a_stored_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 30).unwrap();
+        let start = 1_700_000_000_000i64;
+        let bucket = |timestamp: i64, duration: f64, title: &str| IngestRequest {
+            device_id: "dev-1".into(),
+            hostname: "mbp".into(),
+            buckets: vec![IngestBucket {
+                id: "aw-watcher-window_mbp".into(),
+                bucket_type: "currentwindow".into(),
+                client: "aw-watcher-window".into(),
+                events: vec![ingest_event(
+                    7,
+                    timestamp,
+                    duration,
+                    json!({"app": "Code", "title": title}),
+                )],
+            }],
+        };
+        // Full one-hour event.
+        store.ingest(&bucket(start, 3600.0, "main.rs")).unwrap();
+        // Left-clipped copy from a later query: starts 20 minutes in, same end.
+        store
+            .ingest(&bucket(start + 1_200_000, 2400.0, "main.rs"))
+            .unwrap();
+        // Right-clipped copy ending early, with updated metadata.
+        store.ingest(&bucket(start, 600.0, "renamed.rs")).unwrap();
+
+        let path = store.period_path(period_start_ms(start, store.period_ms()));
+        let conn = Connection::open(path).unwrap();
+        let (timestamp_ms, duration_secs, title): (i64, f64, String) = conn
+            .query_row(
+                "SELECT timestamp_ms, duration_secs, title FROM events WHERE aw_event_id = 7",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(timestamp_ms, start);
+        assert!((duration_secs - 3600.0).abs() < 0.01);
+        assert_eq!(title, "renamed.rs");
+        assert_eq!(store.status().unwrap().total_events, 1);
+    }
+
+    #[test]
+    fn clipped_chunk_pieces_union_back_to_the_full_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 30).unwrap();
+        let start = 1_700_000_000_000i64;
+        let bucket = |timestamp: i64, duration: f64| IngestRequest {
+            device_id: "dev-1".into(),
+            hostname: "mbp".into(),
+            buckets: vec![IngestBucket {
+                id: "aw-watcher-window_mbp".into(),
+                bucket_type: "currentwindow".into(),
+                client: "aw-watcher-window".into(),
+                events: vec![ingest_event(
+                    8,
+                    timestamp,
+                    duration,
+                    json!({"app": "Code", "title": "lib.rs"}),
+                )],
+            }],
+        };
+        // The same event clipped at a chunk boundary, left half then right half.
+        store.ingest(&bucket(start, 1800.0)).unwrap();
+        store.ingest(&bucket(start + 1_800_000, 1800.0)).unwrap();
+
+        let path = store.period_path(period_start_ms(start, store.period_ms()));
+        let conn = Connection::open(path).unwrap();
+        let (timestamp_ms, duration_secs): (i64, f64) = conn
+            .query_row(
+                "SELECT timestamp_ms, duration_secs FROM events WHERE aw_event_id = 8",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(timestamp_ms, start);
+        assert!((duration_secs - 3600.0).abs() < 0.01);
     }
 }

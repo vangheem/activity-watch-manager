@@ -85,7 +85,7 @@ Events are written to the period file that contains their start time. Files are 
 
 A summary does not open one file and hope. It attaches every period file the range can overlap and runs a single `UNION ALL`. The previous file is included too, because a long event can start there and run into the range. The storage panel marks which files the current view actually read.
 
-ActivityWatch grows the duration of a recent event when heartbeats merge, without changing its id. The collector re-sends the last two hours on every poll, and the server upserts on `(device_id, bucket_id, aw_event_id)`.
+ActivityWatch grows the duration of a recent event when heartbeats merge, without changing its id. The collector re-sends the last two hours on every poll, and the server upserts on `(device_id, bucket_id, aw_event_id)`. ActivityWatch clips events to the queried window, so the server keeps the union of the stored and incoming spans and never lets a clipped copy shrink or move an event.
 
 Active time is current-window time with AFK removed. If two window events overlap on one machine, the one that started later keeps that stretch. Two machines are never collapsed into each other, so totals can exceed clock time when more than one computer was in use.
 
